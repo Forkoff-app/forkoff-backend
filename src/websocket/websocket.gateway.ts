@@ -1178,7 +1178,6 @@ export class WebsocketGateway
   }
 
   onModuleDestroy() {
-    this.disconnectGraceTimers.forEach((timer) => clearTimeout(timer));
     // Clear pairing code cleanup interval
     if (this.pairingCodeCleanupInterval) {
       clearInterval(this.pairingCodeCleanupInterval);
