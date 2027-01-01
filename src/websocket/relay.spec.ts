@@ -64,12 +64,20 @@ describe('cloud relay', () => {
   it('accepts status updates from machines without an account and logs no errors', async () => {
     const errors = jest.spyOn(Logger.prototype, 'error');
     const cli = await connectCli();
-    await connect({ clientType: 'machine-scoped', deviceId: cli.id });
     expect(await cli.socket.timeout(2_000).emitWithAck('device_heartbeat', { status: 'online' })).toEqual({ success: true });
     expect(await cli.socket.timeout(2_000).emitWithAck('device_syncing', { syncing: true })).toEqual({ success: true });
     await settle();
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
+  });
+
+  it.each(['session-scoped', 'machine-scoped', undefined])('turns away %s connections without a verified login', async (clientType) => {
+    const cli = await connectCli();
+    const phone = await connectPhone();
+    await pair(cli, phone);
+    const intruder = await connect({ clientType, sessionId: 's', userId: 'victim', deviceId: cli.id });
+    if (intruder.connected) await next(intruder, 'disconnect');
+    await expectDelivery(phone, cli);
   });
 
   it('serves several machines on one phone', async () => {

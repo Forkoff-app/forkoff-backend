@@ -21,7 +21,8 @@ Each release is tagged `v<version>` in git.
 - Routing requires a valid relay token on both sides. A wrong token used to be accepted and saved as the new one.
 - The relay no longer forwards encrypted messages from connections that never paired.
 - Cloud-paired machines without an account no longer fill the logs with database errors.
-- A machine can no longer claim another user's ID in its handshake.
+- Connections can no longer claim a user's ID. Anything other than a CLI or phone needs a verified login.
+- The public device status no longer includes the owner's ID.
 
 ### Removed
 - The prompt queue. Nothing used it, and it stored prompts unencrypted. Its database tables are left in place.

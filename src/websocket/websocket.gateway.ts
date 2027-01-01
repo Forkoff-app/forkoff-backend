@@ -369,6 +369,11 @@ export class WebsocketGateway
         }
       }
 
+      if (!usesPairing && !client.userId) {
+        client.disconnect(true);
+        return;
+      }
+
       // Handle CLI cloud relay client connections (clientType: 'cli')
       const rawClientType = client.handshake.auth?.clientType as string | undefined;
       if (rawClientType === 'cli') {
@@ -441,7 +446,6 @@ export class WebsocketGateway
       const clientType = rawClientType as 'user-scoped' | 'session-scoped' | undefined;
       const sessionId = client.handshake.auth?.sessionId as string | undefined;
       const deviceId = client.handshake.auth?.deviceId;
-      const authUserId = client.handshake.auth?.userId as string | undefined; // userId passed by CLI
       const cliVersion = client.handshake.auth?.cliVersion as string | undefined;
 
       client.clientType = clientType;
@@ -499,7 +503,7 @@ export class WebsocketGateway
             if (!isPrismaError(error, 'P2025')) this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
 
             // Auto-register device if it doesn't exist but we have a valid userId
-            const effectiveUserId = client.userId || authUserId;
+            const effectiveUserId = client.userId;
             if (effectiveUserId) {
               this.logger.log(`Auto-registering device ${deviceId} for user ${truncateId(effectiveUserId)}`);
               try {
@@ -536,16 +540,6 @@ export class WebsocketGateway
               } catch (autoRegisterError) {
                 if (isPrismaError(autoRegisterError, 'P2003')) this.logger.warn(`Device ${truncateId(deviceId)} belongs to an account that no longer exists`);
                 else this.logger.error(`Failed to auto-register device: ${autoRegisterError instanceof Error ? autoRegisterError.message : String(autoRegisterError)}`);
-                // Still set userId from CLI auth as fallback
-                if (!client.userId && authUserId) {
-                  client.userId = authUserId;
-                  if (!this.userConnections.has(authUserId)) {
-                    this.userConnections.set(authUserId, new Set());
-                  }
-                  this.userConnections.get(authUserId)!.add(client.id);
-                  client.join(`user:${authUserId}`);
-                  this.logger.log(`Set client.userId from CLI auth (auto-register failed): ${truncateId(authUserId)}`);
-                }
               }
             } else {
               this.logger.warn(`Cannot auto-register device ${deviceId}: no userId available`);
@@ -553,16 +547,6 @@ export class WebsocketGateway
           }
         }
 
-        // If no deviceId but userId passed by CLI, use that
-        if (!client.userId && authUserId) {
-          client.userId = authUserId;
-          if (!this.userConnections.has(authUserId)) {
-            this.userConnections.set(authUserId, new Set());
-          }
-          this.userConnections.get(authUserId)!.add(client.id);
-          client.join(`user:${authUserId}`);
-          this.logger.log(`Set client.userId from CLI auth: ${truncateId(authUserId)}`);
-        }
 
         // Join session-specific room
         client.join(`session:${sessionId}`);
@@ -619,7 +603,7 @@ export class WebsocketGateway
           if (!isPrismaError(error, 'P2025')) this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
 
           // Auto-register device if it doesn't exist but we have a valid userId
-          const effectiveUserId = client.userId || authUserId;
+          const effectiveUserId = client.userId;
           if (effectiveUserId) {
             this.logger.log(`Auto-registering device ${deviceId} for user ${truncateId(effectiveUserId)}`);
             try {
