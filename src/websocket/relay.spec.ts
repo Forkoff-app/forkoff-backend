@@ -118,6 +118,10 @@ describe('cloud relay', () => {
     expect(allowed.connected).toBe(true);
   });
 
+  it('answers health checks on the test relay', async () => {
+    expect((await fetch(`${relay.url}/health`)).status).toBe(200);
+  });
+
   it('serves several machines on one phone', async () => {
     const [laptop, desktop] = [await connectCli(), await connectCli()];
     let phone = await connectPhone();

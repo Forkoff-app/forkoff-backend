@@ -6,6 +6,7 @@ import { AchievementCheckerService } from '../src/achievements/achievement-check
 import { AnalyticsService } from '../src/analytics/analytics.service';
 import { ClaudeSessionsService } from '../src/claude-sessions/claude-sessions.service';
 import { DevicesService } from '../src/devices/devices.service';
+import { HealthController } from '../src/health/health.controller';
 import { NotificationsService } from '../src/notifications/notifications.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { WebsocketGateway } from '../src/websocket/websocket.gateway';
@@ -60,6 +61,7 @@ export class RelayFixture {
           useValue: { sendPush: async (tokens: string[], title: string, body: string, data: unknown) => { this.pushes.push({ tokens, title, body, data }); } },
         },
       ],
+      controllers: [HealthController],
     }).setLogger(false as never).compile();
     this.app = module.createNestApplication({ logger: false });
     await this.app.listen(0, '127.0.0.1');
