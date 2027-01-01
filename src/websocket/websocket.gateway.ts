@@ -394,15 +394,15 @@ export class WebsocketGateway
         }
 
         client.clientType = 'cli';
-        client.deviceId = cliDeviceId;
-        client.isDevice = true;
 
         client.data.relayToken = client.handshake.auth?.relayToken;
         const pairing = this.pairings.forCli(cliDeviceId, client.data.relayToken);
         if (!pairing && this.pairings.has(cliDeviceId)) {
           this.logger.warn(`CLI ${truncateId(cliDeviceId)} presented no valid relay token — it can only pair again`);
+          client.emit('not_paired');
           return;
         }
+        if (!pairing && client.data.relayToken) client.emit('not_paired');
 
         this.registerCli(client, cliDeviceId);
         if (pairing) this.joinPairedUser(client, pairing.mobileDeviceHash, cliDeviceId);
@@ -822,6 +822,8 @@ export class WebsocketGateway
       );
     }
 
+    for (const [code, { cliSocketId }] of this.pairingCodes) if (cliSocketId === client.id) this.pairingCodes.delete(code);
+
     // Clean up CLI cloud relay client connections
     if (client.clientType === 'cli' && client.deviceId) {
       const current = this.cliClientSockets.get(client.deviceId) === client;
@@ -882,13 +884,14 @@ export class WebsocketGateway
       return { error: 'Invalid pairing code format' };
     }
 
+    const deviceId = client.handshake.auth?.deviceId as string;
     for (const [known, { cliSocketId, cliDeviceId }] of this.pairingCodes) {
-      if (cliSocketId === client.id || cliDeviceId === client.deviceId) this.pairingCodes.delete(known);
+      if (cliSocketId === client.id || cliDeviceId === deviceId) this.pairingCodes.delete(known);
       else if (known === code) return { error: 'Pairing code already in use' };
     }
     this.pairingCodes.set(code, {
       cliSocketId: client.id,
-      cliDeviceId: client.deviceId!,
+      cliDeviceId: deviceId,
       cliDeviceName: data.deviceName || 'CLI Device',
       platform: data.platform || 'unknown',
       createdAt: Date.now(),
@@ -931,6 +934,12 @@ export class WebsocketGateway
         client.emit('pair_device_reject', { reason: 'Unknown mobile device' });
         return { error: 'Unknown mobile device' };
       }
+      const cliSocket = this.connectedSockets.get(entry.cliSocketId) as AuthenticatedSocket | undefined;
+      if (!cliSocket?.connected) {
+        this.pairingCodes.delete(code);
+        client.emit('pair_device_reject', { reason: 'CLI device is no longer connected' });
+        return { error: 'CLI device disconnected' };
+      }
       const pairing = this.pairings.create(entry.cliDeviceId, mobileDeviceId, client.handshake.auth?.relayToken, randomUUID());
       const { pairId, cliRelayToken, mobileRelayToken } = pairing;
       this.prisma.cloudPairing
@@ -945,38 +954,32 @@ export class WebsocketGateway
       this.pairingCodes.delete(code);
 
       // Forward pair_device to CLI socket with mobile info + relay token
-      const cliSocket = this.connectedSockets.get(entry.cliSocketId) as AuthenticatedSocket | undefined;
-      if (cliSocket) {
-        cliSocket.emit('pair_device', {
+      cliSocket.emit('pair_device', {
+        mobileDeviceId,
+        pairId,
+        cliRelayToken,
+      });
+
+      // Wait for CLI ack, then forward to mobile with mobileRelayToken
+      cliSocket.once('pair_device_ack', (ackData: any) => {
+        client.emit('pair_device_ack', {
+          deviceId: ackData.deviceId || entry.cliDeviceId,
+          deviceName: ackData.deviceName || entry.cliDeviceName,
+          platform: ackData.platform || entry.platform,
           mobileDeviceId,
           pairId,
-          cliRelayToken,
+          mobileRelayToken,
         });
 
-        // Wait for CLI ack, then forward to mobile with mobileRelayToken
-        cliSocket.once('pair_device_ack', (ackData: any) => {
-          client.emit('pair_device_ack', {
-            deviceId: ackData.deviceId || entry.cliDeviceId,
-            deviceName: ackData.deviceName || entry.cliDeviceName,
-            platform: ackData.platform || entry.platform,
-            mobileDeviceId,
-            pairId,
-            mobileRelayToken,
-          });
-
-          cliSocket.data.relayToken = cliRelayToken;
-          this.limits.release(cliSocket);
-          this.limits.release(client);
-          this.registerCli(cliSocket, entry.cliDeviceId);
-          this.joinPairedUser(cliSocket, pairing.mobileDeviceHash, entry.cliDeviceId);
-          this.registerMobile(client, mobileDeviceId);
-          this.announceMobile(client, pairing.cliDeviceHash);
-          this.logger.log(`Cloud pairing complete: CLI=${truncateId(entry.cliDeviceId)}, mobile=${truncateId(mobileDeviceId)}`);
-        });
-      } else {
-        client.emit('pair_device_reject', { reason: 'CLI device is no longer connected' });
-        return { error: 'CLI device disconnected' };
-      }
+        cliSocket.data.relayToken = cliRelayToken;
+        this.limits.release(cliSocket);
+        this.limits.release(client);
+        this.registerCli(cliSocket, entry.cliDeviceId);
+        this.joinPairedUser(cliSocket, pairing.mobileDeviceHash, entry.cliDeviceId);
+        this.registerMobile(client, mobileDeviceId);
+        this.announceMobile(client, pairing.cliDeviceHash);
+        this.logger.log(`Cloud pairing complete: CLI=${truncateId(entry.cliDeviceId)}, mobile=${truncateId(mobileDeviceId)}`);
+      });
 
       return { success: true };
     }
@@ -1060,6 +1063,8 @@ export class WebsocketGateway
   }
 
   private registerCli(client: AuthenticatedSocket, cliDeviceId: string): void {
+    client.deviceId = cliDeviceId;
+    client.isDevice = true;
     this.cliClientConnections.set(cliDeviceId, client.id);
     this.cliClientSockets.set(cliDeviceId, client);
     this.deviceConnections.set(cliDeviceId, client.id);
@@ -1607,27 +1612,18 @@ export class WebsocketGateway
     @MessageBody()
     data: {
       sessionKey: string;
-      deviceId?: string; // Accept deviceId from body as fallback
       directory: string;
       state: 'active' | 'inactive' | 'suspended';
       lastUsedAt?: string;
       transcriptPath?: string;
     },
   ) {
-    // Use deviceId from body as fallback (handles race condition where
-    // handleConnection hasn't finished setting client.deviceId yet)
-    const deviceId = client.deviceId || data.deviceId;
+    const { deviceId } = client;
     this.logger.log(`Received claude_session_update: ${data.sessionKey}, deviceId: ${deviceId}`);
 
     if (!deviceId) {
-      this.logger.warn(`claude_session_update rejected: no deviceId on socket or in data`);
+      this.logger.warn(`claude_session_update rejected: no deviceId on socket`);
       return { error: 'Not authenticated as device' };
-    }
-
-    // Set client.deviceId if it was missing but provided in data
-    if (!client.deviceId && data.deviceId) {
-      client.deviceId = data.deviceId;
-      client.isDevice = true;
     }
 
     // Prepare session data for broadcast
@@ -1686,14 +1682,9 @@ export class WebsocketGateway
       }>;
     },
   ) {
-    const deviceId = client.deviceId || data.sessions?.[0]?.deviceId;
+    const { deviceId } = client;
     if (!deviceId) {
       return { error: 'Not authenticated as device' };
-    }
-
-    if (!client.deviceId && data.sessions?.[0]?.deviceId) {
-      client.deviceId = data.sessions[0].deviceId;
-      client.isDevice = true;
     }
 
     this.logger.log(`Received claude_session_batch_update: ${data.sessions?.length ?? 0} sessions`);

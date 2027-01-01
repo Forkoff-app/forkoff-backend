@@ -15,6 +15,8 @@ Each release is tagged `v<version>` in git.
 
 ### Fixed
 - Pairing a machine again is saved, so it survives a server restart.
+- A code whose computer has gone no longer breaks that computer's existing pairing.
+- A computer is told when its pairing no longer exists.
 - The machine is told when the phone connects, disconnects or returns, using the phone's real ID.
 
 ### Security
@@ -23,6 +25,7 @@ Each release is tagged `v<version>` in git.
 - Cloud-paired machines without an account no longer fill the logs with database errors.
 - Connections can no longer claim a user's ID. Anything other than a CLI or phone needs a verified login.
 - The public device status no longer includes the owner's ID.
+- Session updates are accepted only from the computer they belong to.
 - Key exchanges carry the new pairing proof, and only a paired device can send as itself.
 - Ten wrong pairing codes block an address for 10 minutes. Unpaired connections are limited to 50 per address and 15 minutes.
 - Login and other request limits count each visitor separately behind a proxy.

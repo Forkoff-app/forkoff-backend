@@ -122,6 +122,44 @@ describe('cloud relay', () => {
     expect((await fetch(`${relay.url}/health`)).status).toBe(200);
   });
 
+  it('keeps a working pairing when a code is entered after its CLI has gone', async () => {
+    const [cli, phone] = [await connectCli(), await connectPhone()];
+    await pair(cli, phone);
+    const second = await connectCli(cli.id, cli.token);
+    second.socket.emit('register_pairing_code', { code: 'ABANDON1', deviceId: cli.id, deviceName: 'x', platform: 'linux' });
+    await settle();
+    second.socket.disconnect();
+    await settle();
+    const rejected = next(phone.socket, 'pair_device_reject');
+    phone.socket.emit('pair_device', { pairingCode: 'ABANDON1', mobileDeviceId: phone.id });
+    await rejected;
+    const back = await connectCli(cli.id, cli.token);
+    await settle();
+    await expectDelivery(phone, back);
+  });
+
+  it('ignores session updates from a connection that only claims to be a computer', async () => {
+    const [cli, phone] = [await connectCli(), await connectPhone()];
+    await pair(cli, phone);
+    for (const impostor of [await connectPhone(), await connectCli(cli.id, 'wrong')]) {
+      const quiet = silent(phone.socket, 'claude_session_update');
+      const update = { sessionKey: 's', deviceId: cli.id, directory: '/x', state: 'active' };
+      impostor.socket.emit('claude_session_update', update);
+      impostor.socket.emit('claude_session_batch_update', { sessions: [update] });
+      expect(await quiet).toBe(true);
+    }
+  });
+
+  it('tells a computer that its pairing is gone', async () => {
+    const [cli, phone] = [await connectCli(), await connectPhone()];
+    await pair(cli, phone);
+    phone.socket.emit('unpair_device', { deviceId: cli.id });
+    await settle();
+    const socket = io(relay.url, { auth: { clientType: 'cli', deviceId: cli.id, relayToken: cli.token }, transports: ['websocket'], forceNew: true, reconnection: false });
+    sockets.push(socket);
+    await next(socket, 'not_paired');
+  });
+
   it('serves several machines on one phone', async () => {
     const [laptop, desktop] = [await connectCli(), await connectCli()];
     let phone = await connectPhone();
