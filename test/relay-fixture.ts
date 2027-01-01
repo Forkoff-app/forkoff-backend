@@ -50,7 +50,7 @@ export class RelayFixture {
       providers: [
         WebsocketGateway,
         { provide: ConfigService, useValue: { get: (key: string) => (key.startsWith('SUPABASE') ? 'http://localhost' : null) } },
-        { provide: DevicesService, useValue: { updateStatus: async () => { throw new Error('not registered'); } } },
+        { provide: DevicesService, useValue: { updateStatus: async () => { throw Object.assign(new Error('not registered'), { code: 'P2025' }); } } },
         { provide: ClaudeSessionsService, useValue: { onSessionNamed: () => undefined } },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },

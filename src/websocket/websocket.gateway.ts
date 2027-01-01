@@ -130,6 +130,8 @@ interface ClaudeMessagePayload {
   };
 }
 
+const isPrismaError = (error: unknown, code: string) => (error as { code?: string })?.code === code;
+
 @SkipThrottle()
 @WebSocketGateway({
   cors: {
@@ -494,7 +496,7 @@ export class WebsocketGateway
               });
             }
           } catch (error) {
-            this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
+            if (!isPrismaError(error, 'P2025')) this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
 
             // Auto-register device if it doesn't exist but we have a valid userId
             const effectiveUserId = client.userId || authUserId;
@@ -532,7 +534,8 @@ export class WebsocketGateway
                   sessionId,
                 });
               } catch (autoRegisterError) {
-                this.logger.error(`Failed to auto-register device: ${autoRegisterError instanceof Error ? autoRegisterError.message : String(autoRegisterError)}`);
+                if (isPrismaError(autoRegisterError, 'P2003')) this.logger.warn(`Device ${truncateId(deviceId)} belongs to an account that no longer exists`);
+                else this.logger.error(`Failed to auto-register device: ${autoRegisterError instanceof Error ? autoRegisterError.message : String(autoRegisterError)}`);
                 // Still set userId from CLI auth as fallback
                 if (!client.userId && authUserId) {
                   client.userId = authUserId;
@@ -613,7 +616,7 @@ export class WebsocketGateway
             });
           }
         } catch (error) {
-          this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
+          if (!isPrismaError(error, 'P2025')) this.logger.error(`Error updating device status: ${error instanceof Error ? error.message : String(error)}`);
 
           // Auto-register device if it doesn't exist but we have a valid userId
           const effectiveUserId = client.userId || authUserId;
@@ -647,7 +650,8 @@ export class WebsocketGateway
                 cliVersion,
               });
             } catch (autoRegisterError) {
-              this.logger.error(`Failed to auto-register device: ${autoRegisterError instanceof Error ? autoRegisterError.message : String(autoRegisterError)}`);
+              if (isPrismaError(autoRegisterError, 'P2003')) this.logger.warn(`Device ${truncateId(deviceId)} belongs to an account that no longer exists`);
+              else this.logger.error(`Failed to auto-register device: ${autoRegisterError instanceof Error ? autoRegisterError.message : String(autoRegisterError)}`);
             }
           } else {
             this.logger.warn(`Cannot auto-register device ${deviceId}: no userId available`);
@@ -701,11 +705,11 @@ export class WebsocketGateway
       // Notify user about session disconnection
       if (client.deviceId) {
         try {
-          const device = await this.devicesService.updateStatus(
+          const device = await this.updateKnownDevice(
             client.deviceId,
             DeviceStatus.ONLINE, // Device may still be online, just this session ended
           );
-          if (device.userId && device.userId !== 'pending') {
+          if (device?.userId && device.userId !== 'pending') {
             this.server.to(`user:${device.userId}`).emit('session_disconnected', {
               deviceId: client.deviceId,
               sessionId: client.sessionId,
@@ -759,10 +763,11 @@ export class WebsocketGateway
           });
           const wasAlreadyOffline = currentDevice?.status === DeviceStatus.OFFLINE;
 
-          const device = await this.devicesService.updateStatus(
+          const device = await this.updateKnownDevice(
             disconnectedDeviceId,
             DeviceStatus.OFFLINE,
           );
+          if (!device) return;
 
           // Mark all Claude sessions as inactive when device goes offline
           try {
@@ -1149,13 +1154,13 @@ export class WebsocketGateway
     }
 
     const status = this.mapDeviceStatus(data.status);
-    const device = await this.devicesService.updateStatus(
+    const device = await this.updateKnownDevice(
       client.deviceId,
       status,
     );
 
     // Notify user of status update
-    if (device.userId && device.userId !== 'pending') {
+    if (device?.userId && device.userId !== 'pending') {
       this.server.to(`user:${device.userId}`).emit('device_status', {
         deviceId: client.deviceId,
         status,
@@ -1178,13 +1183,13 @@ export class WebsocketGateway
     }
 
     const status = data.syncing ? DeviceStatus.SYNCING : DeviceStatus.ONLINE;
-    const device = await this.devicesService.updateStatus(
+    const device = await this.updateKnownDevice(
       client.deviceId,
       status,
     );
 
     // Notify user
-    if (device.userId && device.userId !== 'pending') {
+    if (device?.userId && device.userId !== 'pending') {
       this.server.to(`user:${device.userId}`).emit('device_status', {
         deviceId: client.deviceId,
         status,
@@ -1193,6 +1198,13 @@ export class WebsocketGateway
     }
 
     return { success: true };
+  }
+
+  private updateKnownDevice(deviceId: string, status: DeviceStatus) {
+    return this.devicesService.updateStatus(deviceId, status).catch((error) => {
+      if (isPrismaError(error, 'P2025')) return null;
+      throw error;
+    });
   }
 
   // Cancel a pending disconnect grace timer for a device (called on reconnect/recovery)

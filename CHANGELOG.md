@@ -20,6 +20,7 @@ Each release is tagged `v<version>` in git.
 ### Security
 - Routing requires a valid relay token on both sides. A wrong token used to be accepted and saved as the new one.
 - The relay no longer forwards encrypted messages from connections that never paired.
+- Cloud-paired machines without an account no longer fill the logs with database errors.
 - A machine can no longer claim another user's ID in its handshake.
 
 ### Removed

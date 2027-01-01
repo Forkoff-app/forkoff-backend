@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { io, Socket } from 'socket.io-client';
 import { RelayFixture } from '../../test/relay-fixture';
 
@@ -59,6 +60,17 @@ describe('cloud relay', () => {
   beforeAll(() => relay.start());
   afterEach(() => { sockets.splice(0).forEach((socket) => socket.disconnect()); });
   afterAll(() => relay.stop());
+
+  it('accepts status updates from machines without an account and logs no errors', async () => {
+    const errors = jest.spyOn(Logger.prototype, 'error');
+    const cli = await connectCli();
+    await connect({ clientType: 'machine-scoped', deviceId: cli.id });
+    expect(await cli.socket.timeout(2_000).emitWithAck('device_heartbeat', { status: 'online' })).toEqual({ success: true });
+    expect(await cli.socket.timeout(2_000).emitWithAck('device_syncing', { syncing: true })).toEqual({ success: true });
+    await settle();
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
 
   it('serves several machines on one phone', async () => {
     const [laptop, desktop] = [await connectCli(), await connectCli()];
