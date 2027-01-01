@@ -35,7 +35,7 @@ describe('WebsocketGateway - E2EE', () => {
 
   const mockRecipientSocket = {
     id: 'socket-456',
-    userId: 'user-456',
+    userId: 'user-123',
     deviceId: 'device-456',
     emit: jest.fn(),
   };
@@ -51,7 +51,7 @@ describe('WebsocketGateway - E2EE', () => {
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
         { provide: PromptQueueService, useValue: {} },
-        { provide: PrismaService, useValue: {} },
+        { provide: PrismaService, useValue: { device: { findUnique: jest.fn().mockResolvedValue({ userId: 'user-123' }) } } },
       ],
     }).compile();
 
@@ -140,6 +140,7 @@ describe('WebsocketGateway - E2EE', () => {
 
       expect(mockSocket.emit).toHaveBeenCalledWith('encrypted_key_exchange_ack', {
         senderDeviceId: 'device-456',
+        recipientDeviceId: 'device-123',
         ephemeralPublicKey: 'base64-ephemeral-key-ack',
       });
     });

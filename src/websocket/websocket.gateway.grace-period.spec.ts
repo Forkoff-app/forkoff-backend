@@ -40,7 +40,7 @@ describe('WebsocketGateway - Disconnect Grace Period', () => {
     markAllInactive: jest.fn().mockResolvedValue({ count: 0, sessionKeys: [] }),
   };
 
-  const mockPrismaService = {};
+  const mockPrismaService = { device: { findUnique: jest.fn().mockResolvedValue({ status: 'ONLINE' }) } };
 
   // Mock server
   const emittedEvents: Array<{ room: string; event: string; data: any }> = [];
@@ -65,7 +65,7 @@ describe('WebsocketGateway - Disconnect Grace Period', () => {
         { provide: ConfigService, useValue: mockConfigService },
         { provide: DevicesService, useValue: mockDevicesService },
         { provide: ClaudeSessionsService, useValue: mockClaudeSessionsService },
-        { provide: NotificationsService, useValue: {} },
+        { provide: NotificationsService, useValue: { sendPushToUser: jest.fn().mockResolvedValue(undefined) } },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
         { provide: PromptQueueService, useValue: {} },
@@ -94,8 +94,7 @@ describe('WebsocketGateway - Disconnect Grace Period', () => {
       id: socketId,
       userId,
       deviceId,
-      clientType: 'session-scoped' as const,
-      sessionId: `session-${socketId}`,
+      clientType: 'cli' as const,
     } as any;
   }
 

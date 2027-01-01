@@ -171,7 +171,7 @@ describe('WebsocketGateway - Device Disconnect Session Cleanup', () => {
     markAllInactive: jest.fn().mockResolvedValue({ count: 3, sessionKeys: ['session-1', 'session-2', 'session-3'] }),
   };
 
-  const mockPrismaService = {};
+  const mockPrismaService = { device: { findUnique: jest.fn().mockResolvedValue({ status: 'ONLINE' }) } };
 
   const emittedEvents: Array<{ room: string; event: string; data: any }> = [];
   const mockServer = {
@@ -203,7 +203,7 @@ describe('WebsocketGateway - Device Disconnect Session Cleanup', () => {
         { provide: ConfigService, useValue: mockConfigService },
         { provide: DevicesService, useValue: mockDevicesService },
         { provide: ClaudeSessionsService, useValue: mockClaudeSessionsService },
-        { provide: NotificationsService, useValue: {} },
+        { provide: NotificationsService, useValue: { sendPushToUser: jest.fn().mockResolvedValue(undefined) } },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
         { provide: PromptQueueService, useValue: {} },
@@ -225,8 +225,7 @@ describe('WebsocketGateway - Device Disconnect Session Cleanup', () => {
       id: 'socket-cli-1',
       userId: 'user-1',
       deviceId: 'device-123',
-      clientType: 'session-scoped',
-      sessionId: 'session-1',
+      clientType: 'cli',
     } as any;
 
     await gateway.handleDisconnect(cliClient);
@@ -254,8 +253,7 @@ describe('WebsocketGateway - Device Disconnect Session Cleanup', () => {
       id: 'socket-cli-1',
       userId: 'user-1',
       deviceId: 'device-123',
-      clientType: 'session-scoped',
-      sessionId: 'session-1',
+      clientType: 'cli',
     } as any;
 
     await gateway.handleDisconnect(cliClient);
@@ -275,8 +273,7 @@ describe('WebsocketGateway - Device Disconnect Session Cleanup', () => {
       id: 'socket-cli-1',
       userId: 'user-1',
       deviceId: 'device-123',
-      clientType: 'session-scoped',
-      sessionId: 'session-1',
+      clientType: 'cli',
     } as any;
 
     await gateway.handleDisconnect(cliClient);
