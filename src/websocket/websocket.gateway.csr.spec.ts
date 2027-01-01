@@ -15,7 +15,6 @@ import { ClaudeSessionsService } from '../claude-sessions/claude-sessions.servic
 import { NotificationsService } from '../notifications/notifications.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AchievementCheckerService } from '../achievements/achievement-checker.service';
-import { PromptQueueService } from '../prompt-queue/prompt-queue.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 describe('WebsocketGateway - Connection State Recovery', () => {
@@ -61,13 +60,13 @@ describe('WebsocketGateway - Connection State Recovery', () => {
         { provide: NotificationsService, useValue: {} },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
-        { provide: PromptQueueService, useValue: {} },
         { provide: PrismaService, useValue: mockPrismaService },
       ],
     }).compile();
 
     gateway = module.get<WebsocketGateway>(WebsocketGateway);
     gateway['server'] = mockServer as any;
+    gateway['supabase'] = { auth: { getUser: async () => ({ data: { user: { id: 'user-1' } }, error: null }) } } as any;
   });
 
   afterEach(() => {
@@ -227,7 +226,7 @@ describe('WebsocketGateway - Connection State Recovery', () => {
             deviceId: 'device-normal-1',
             sessionId: 'session-normal-1',
             clientType: 'session-scoped',
-            // No token, so Supabase auth won't be attempted
+            token: 'valid',
           },
           headers: {},
         },
@@ -249,6 +248,7 @@ describe('WebsocketGateway - Connection State Recovery', () => {
             deviceId: 'device-normal-2',
             sessionId: 'session-normal-2',
             clientType: 'session-scoped',
+            token: 'valid',
           },
           headers: {},
         },

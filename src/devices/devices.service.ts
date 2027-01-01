@@ -305,7 +305,6 @@ export class DevicesService {
     id: string;
     name: string;
     status: string;
-    userId: string | null;
     isPaired: boolean;
   }> {
     const device = await this.prisma.device.findUnique({
@@ -320,7 +319,6 @@ export class DevicesService {
       id: device.id,
       name: device.name,
       status: device.status,
-      userId: device.userId,
       isPaired: device.userId !== null,
     };
   }

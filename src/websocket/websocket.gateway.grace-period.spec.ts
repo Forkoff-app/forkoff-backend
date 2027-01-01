@@ -17,7 +17,6 @@ import { ClaudeSessionsService } from '../claude-sessions/claude-sessions.servic
 import { NotificationsService } from '../notifications/notifications.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AchievementCheckerService } from '../achievements/achievement-checker.service';
-import { PromptQueueService } from '../prompt-queue/prompt-queue.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 describe('WebsocketGateway - Disconnect Grace Period', () => {
@@ -68,7 +67,6 @@ describe('WebsocketGateway - Disconnect Grace Period', () => {
         { provide: NotificationsService, useValue: { sendPushToUser: jest.fn().mockResolvedValue(undefined) } },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
-        { provide: PromptQueueService, useValue: {} },
         { provide: PrismaService, useValue: mockPrismaService },
       ],
     }).compile();

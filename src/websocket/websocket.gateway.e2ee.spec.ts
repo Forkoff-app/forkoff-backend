@@ -6,7 +6,6 @@ import { ClaudeSessionsService } from '../claude-sessions/claude-sessions.servic
 import { NotificationsService } from '../notifications/notifications.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AchievementCheckerService } from '../achievements/achievement-checker.service';
-import { PromptQueueService } from '../prompt-queue/prompt-queue.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 describe('WebsocketGateway - E2EE', () => {
@@ -50,7 +49,6 @@ describe('WebsocketGateway - E2EE', () => {
         { provide: NotificationsService, useValue: {} },
         { provide: AnalyticsService, useValue: {} },
         { provide: AchievementCheckerService, useValue: {} },
-        { provide: PromptQueueService, useValue: {} },
         { provide: PrismaService, useValue: { device: { findUnique: jest.fn().mockResolvedValue({ userId: 'user-123' }) } } },
       ],
     }).compile();
