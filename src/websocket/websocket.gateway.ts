@@ -138,7 +138,7 @@ interface ClaudeMessagePayload {
       : true,
   },
   namespace: '/',
-  maxHttpBufferSize: 5e6, // 5MB - transcript history payloads can be large
+  maxHttpBufferSize: 8e6, // transcript history and attached images can be large
   connectionStateRecovery: {
     maxDisconnectionDuration: 120_000, // 2 minutes - allows brief disconnects to recover seamlessly
     skipMiddlewares: true, // Skip auth re-verification on recovery (session already authenticated)
@@ -306,7 +306,8 @@ export class WebsocketGateway
     this.logger.log(`handleConnection start`);
 
     // Connection State Recovery: if the client recovered, restore in-memory maps and skip heavy DB ops
-    if ((client as any).recovered) {
+    const usesPairing = ['cli', 'mobile'].includes(client.handshake.auth?.clientType);
+    if ((client as any).recovered && !usesPairing) {
       this.logger.log(`Client ${client.id} recovered via Connection State Recovery`);
       const deviceId = client.handshake.auth?.deviceId as string | undefined;
       const sessionId = client.handshake.auth?.sessionId as string | undefined;
@@ -999,6 +1000,21 @@ export class WebsocketGateway
       return { success: true };
     }
     return { error: 'Not authenticated' };
+  }
+
+  @SubscribeMessage('unpair_device')
+  async handleUnpairDevice(@ConnectedSocket() client: AuthenticatedSocket, @MessageBody() data: { deviceId: string }) {
+    if (!client.pairedMobileId || !data?.deviceId) return { error: 'Not authenticated' };
+    const mobileDeviceHash = hashDeviceId(client.pairedMobileId);
+    if (!this.pairings.remove(data.deviceId, mobileDeviceHash)) return { error: 'Not paired with this device' };
+
+    await this.prisma.cloudPairing.deleteMany({ where: { cliDeviceHash: hashDeviceId(data.deviceId), mobileDeviceHash } });
+    this.deviceOwnershipCache.delete(data.deviceId);
+    client.leave(`device:${data.deviceId}`);
+    const cli = this.cliClientSockets.get(data.deviceId);
+    cli?.emit('mobile_disconnected', { deviceId: client.pairedMobileId, reason: 'unpaired' });
+    cli?.leave(`user:${client.userId}`);
+    return { success: true };
   }
 
   @SubscribeMessage('attention')
@@ -3068,7 +3084,8 @@ export class WebsocketGateway
     }
     // Allow if devices are paired (cloud relay) — no userId required for paired devices
     const isPaired = data.senderDeviceId && this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
-    if (!isPaired && client.userId) {
+    if (!isPaired) {
+      if (!client.userId) return { error: 'Not authenticated' };
       if (data.senderDeviceId && !(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {
         return { error: 'Not authorized for this device' };
       }
@@ -3112,7 +3129,8 @@ export class WebsocketGateway
       return;
     }
     const isPairedAck = data.senderDeviceId && this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
-    if (!isPairedAck && client.userId) {
+    if (!isPairedAck) {
+      if (!client.userId) return { error: 'Not authenticated' };
       if (data.senderDeviceId && !(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {
         return { error: 'Not authorized for this device' };
       }
@@ -3162,7 +3180,8 @@ export class WebsocketGateway
     }
     // Verify sender owns both devices (or they are paired via cloud relay)
     const isPairedMsg = this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
-    if (!isPairedMsg && client.userId) {
+    if (!isPairedMsg) {
+      if (!client.userId) return { error: 'Not authenticated' };
       if (!(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {
         return { error: 'Not authorized for this device' };
       }

@@ -34,6 +34,11 @@ export class RelayFixture {
           if (row) Object.assign(row, update);
           else this.rows.push({ ...create });
         },
+        deleteMany: async ({ where }: any) => {
+          const index = this.rows.findIndex((row) => row.cliDeviceHash === where.cliDeviceHash && row.mobileDeviceHash === where.mobileDeviceHash);
+          if (index >= 0) this.rows.splice(index, 1);
+          return { count: index >= 0 ? 1 : 0 };
+        },
         updateMany: async ({ where, data }: any) => {
           const rows = forPhone(where.mobileDeviceHash);
           rows.forEach((row) => Object.assign(row, data));

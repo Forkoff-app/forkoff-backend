@@ -120,6 +120,11 @@ describe('cloud relay', () => {
     await expectDelivery(cli, phone);
     await expectDelivery(phone, cli);
 
+    const stranger = await connectPhone();
+    const fromStranger = silent(cli.socket, 'encrypted_message');
+    stranger.socket.emit('encrypted_message', message(stranger, cli, 'hello'));
+    expect(await fromStranger).toBe(true);
+
     const toFakePhone = silent(fakePhone.socket, 'encrypted_message');
     const toFakeCli = silent(fakeCli.socket, 'encrypted_message');
     cli.socket.emit('encrypted_message', message(cli, phone, 'private'));
@@ -141,6 +146,34 @@ describe('cloud relay', () => {
     const attacker = await connectPhone(phone.id);
     await pair(attackerCli, attacker);
     expect(attacker.token).not.toBe(phone.token);
+  });
+
+  it('unpairs one machine and keeps the other, even after a restart', async () => {
+    const [kept, removed] = [await connectCli(), await connectCli()];
+    let phone = await connectPhone();
+    await pair(kept, phone);
+    phone.socket.disconnect();
+    phone = await connectPhone(phone.id, phone.token);
+    await pair(removed, phone);
+
+    const stranger = await connectPhone();
+    stranger.socket.emit('unpair_device', { deviceId: kept.id, mobileDeviceId: phone.id });
+    const told = next(removed.socket, 'mobile_disconnected');
+    phone.socket.emit('unpair_device', { deviceId: removed.id, mobileDeviceId: phone.id });
+    expect((await told).reason).toBe('unpaired');
+    await expectDelivery(kept, phone);
+    const received = silent(phone.socket, 'encrypted_message');
+    removed.socket.emit('encrypted_message', message(removed, phone, 'after'));
+    expect(await received).toBe(true);
+
+    await relay.restart();
+    const back = await connectCli(kept.id, kept.token);
+    const gone = await connectCli(removed.id, removed.token);
+    const connected = next(back.socket, 'mobile_connected');
+    const forgotten = silent(gone.socket, 'mobile_connected');
+    await connectPhone(phone.id, phone.token);
+    await connected;
+    expect(await forgotten).toBe(true);
   });
 
   it('pushes a contentless alert at once, then one more for the rest of a burst', async () => {

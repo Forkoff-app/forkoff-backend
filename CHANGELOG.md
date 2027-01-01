@@ -9,6 +9,8 @@ Each release is tagged `v<version>` in git.
 ### Added
 - One phone can use several machines at the same time.
 - Encrypted approval requests now trigger a push. It says only "Claude needs you"; the relay never learns what Claude asked.
+- Unpairing from the phone removes the pairing on the server.
+- Messages up to 8 MB, so images fit.
 - Relay tests over real sockets.
 
 ### Fixed
@@ -17,6 +19,7 @@ Each release is tagged `v<version>` in git.
 
 ### Security
 - Routing requires a valid relay token on both sides. A wrong token used to be accepted and saved as the new one.
+- The relay no longer forwards encrypted messages from connections that never paired.
 - A machine can no longer claim another user's ID in its handshake.
 
 ### Removed
