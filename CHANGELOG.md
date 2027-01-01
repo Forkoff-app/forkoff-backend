@@ -23,6 +23,7 @@ Each release is tagged `v<version>` in git.
 - Cloud-paired machines without an account no longer fill the logs with database errors.
 - Connections can no longer claim a user's ID. Anything other than a CLI or phone needs a verified login.
 - The public device status no longer includes the owner's ID.
+- Updated dependencies with known vulnerabilities.
 
 ### Removed
 - The prompt queue. Nothing used it, and it stored prompts unencrypted. Its database tables are left in place.
