@@ -2,6 +2,7 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { WinstonModule } from 'nest-winston';
 import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
@@ -10,6 +11,7 @@ import { winstonConfig } from './logging/winston.config';
 import { AllExceptionsFilter } from './logging/all-exceptions.filter';
 import { GatewayAuthService } from './gateway/gateway-auth.service';
 import { createGatewayProxy } from './gateway/gateway-proxy';
+import { TRUSTED_PROXIES } from './websocket/connection-limits';
 
 // Store server reference for graceful shutdown
 let server: any;
@@ -20,10 +22,12 @@ async function bootstrap() {
   // Load secrets from AWS Secrets Manager before anything else
   await loadSecrets();
 
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bodyParser: false,
     logger: WinstonModule.createLogger(winstonConfig),
   });
+
+  app.set('trust proxy', TRUSTED_PROXIES);
 
   if (process.env.GATEWAY_ENABLED === 'true') {
     app.use('/gw', createGatewayProxy(app.get(GatewayAuthService)));

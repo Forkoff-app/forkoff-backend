@@ -17,6 +17,7 @@ import { ClaudeSessionsService } from '../claude-sessions/claude-sessions.servic
 import { NotificationsService } from '../notifications/notifications.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AchievementCheckerService } from '../achievements/achievement-checker.service';
+import { ConnectionLimits } from './connection-limits';
 import { hashDeviceId, PairingRegistry } from './pairing-registry';
 import { PrismaService } from '../prisma/prisma.service';
 import { DeviceStatus } from '@prisma/client';
@@ -232,6 +233,7 @@ export class WebsocketGateway
   // Cloud relay: in-memory pairing code store (code -> CLI info, TTL: 10min)
   private pairingCodes = new Map<string, PairingCodeEntry>();
   private pairings = new PairingRegistry();
+  private limits = new ConnectionLimits();
   private mobileSockets = new Map<string, AuthenticatedSocket>();
   private lastAttentionAt = new Map<string, number>();
   private delayedAttention = new Map<string, NodeJS.Timeout>();
@@ -370,6 +372,13 @@ export class WebsocketGateway
       }
 
       if (!usesPairing && !client.userId) {
+        client.disconnect(true);
+        return;
+      }
+
+      const { deviceId: cliId, mobileDeviceId: phoneId, relayToken, clientType: kind } = client.handshake.auth ?? {};
+      const paired = kind === 'cli' ? !!cliId && this.pairings.forCli(cliId, relayToken) : !!phoneId && this.pairings.forMobile(phoneId, relayToken).length > 0;
+      if (usesPairing && !paired && !this.limits.holdUnpaired(client)) {
         client.disconnect(true);
         return;
       }
@@ -651,6 +660,7 @@ export class WebsocketGateway
   }
 
   async handleDisconnect(client: AuthenticatedSocket) {
+    this.limits.release(client);
     // Remove from user connections
     if (client.userId) {
       const userSockets = this.userConnections.get(client.userId);
@@ -872,6 +882,10 @@ export class WebsocketGateway
       return { error: 'Invalid pairing code format' };
     }
 
+    for (const [known, { cliSocketId, cliDeviceId }] of this.pairingCodes) {
+      if (cliSocketId === client.id || cliDeviceId === client.deviceId) this.pairingCodes.delete(known);
+      else if (known === code) return { error: 'Pairing code already in use' };
+    }
     this.pairingCodes.set(code, {
       cliSocketId: client.id,
       cliDeviceId: client.deviceId!,
@@ -893,9 +907,13 @@ export class WebsocketGateway
     @ConnectedSocket() client: AuthenticatedSocket,
     @MessageBody() data: { pairingCode: string; mobileDeviceId: string },
   ) {
-    const code = data.pairingCode?.toUpperCase();
+    const code = typeof data?.pairingCode === 'string' && data.pairingCode.toUpperCase();
     if (!code) {
       return { error: 'Pairing code required' };
+    }
+    if (!this.limits.mayGuess(client)) {
+      client.emit('pair_device_reject', { reason: 'Too many wrong codes. Try again in 10 minutes.' });
+      return { error: 'Too many wrong codes' };
     }
 
     // Check in-memory pairing codes (cloud relay flow)
@@ -947,6 +965,8 @@ export class WebsocketGateway
           });
 
           cliSocket.data.relayToken = cliRelayToken;
+          this.limits.release(cliSocket);
+          this.limits.release(client);
           this.registerCli(cliSocket, entry.cliDeviceId);
           this.joinPairedUser(cliSocket, pairing.mobileDeviceHash, entry.cliDeviceId);
           this.registerMobile(client, mobileDeviceId);
@@ -964,6 +984,8 @@ export class WebsocketGateway
     // Not in in-memory store — fall through to legacy DB-based pairing
     // (handled by existing devices controller / service)
     this.logger.log(`Pairing code ${code.slice(0, 4)}**** not in cloud relay — legacy flow`);
+    this.limits.noteWrongCode(client);
+    client.emit('pair_device_reject', { reason: 'Invalid pairing code' });
     return { error: 'Invalid pairing code' };
   }
 
@@ -1056,6 +1078,11 @@ export class WebsocketGateway
     client.userId ??= `paired:${mobileDeviceHash}`;
     client.join(`user:${client.userId}`);
     if (cliDeviceId) this.deviceOwnershipCache.set(cliDeviceId, { userId: client.userId, cachedAt: Date.now() });
+  }
+
+  private isPairedSender(client: AuthenticatedSocket, { senderDeviceId, recipientDeviceId }: { senderDeviceId: string; recipientDeviceId: string }): boolean {
+    const isSender = client.pairedMobileId === senderDeviceId || this.cliClientSockets.get(senderDeviceId) === client;
+    return !!senderDeviceId && isSender && this.areDevicesPaired(senderDeviceId, recipientDeviceId);
   }
 
   private announceMobile(client: AuthenticatedSocket, cliDeviceHash: string): void {
@@ -3071,6 +3098,7 @@ export class WebsocketGateway
       ephemeralPublicKey: string;
       identityPublicKey?: string;
       signature?: string;
+      pairingProof?: string;
     },
     @ConnectedSocket() client: AuthenticatedSocket,
   ) {
@@ -3079,7 +3107,7 @@ export class WebsocketGateway
       return;
     }
     // Allow if devices are paired (cloud relay) — no userId required for paired devices
-    const isPaired = data.senderDeviceId && this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
+    const isPaired = this.isPairedSender(client, data);
     if (!isPaired) {
       if (!client.userId) return { error: 'Not authenticated' };
       if (data.senderDeviceId && !(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {
@@ -3100,6 +3128,7 @@ export class WebsocketGateway
         ephemeralPublicKey: data.ephemeralPublicKey,
         ...(data.identityPublicKey && { identityPublicKey: data.identityPublicKey }),
         ...(data.signature && { signature: data.signature }),
+        ...(data.pairingProof && { pairingProof: data.pairingProof }),
       });
     }
     // If recipient offline, silently ignore (could store for later delivery)
@@ -3117,6 +3146,7 @@ export class WebsocketGateway
       ephemeralPublicKey: string;
       identityPublicKey?: string;
       signature?: string;
+      pairingProof?: string;
     },
     @ConnectedSocket() client: AuthenticatedSocket,
   ) {
@@ -3124,7 +3154,7 @@ export class WebsocketGateway
       client.emit('error', { message: 'recipientDeviceId is required' });
       return;
     }
-    const isPairedAck = data.senderDeviceId && this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
+    const isPairedAck = this.isPairedSender(client, data);
     if (!isPairedAck) {
       if (!client.userId) return { error: 'Not authenticated' };
       if (data.senderDeviceId && !(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {
@@ -3145,6 +3175,7 @@ export class WebsocketGateway
         ephemeralPublicKey: data.ephemeralPublicKey,
         ...(data.identityPublicKey && { identityPublicKey: data.identityPublicKey }),
         ...(data.signature && { signature: data.signature }),
+        ...(data.pairingProof && { pairingProof: data.pairingProof }),
       });
     }
   }
@@ -3175,7 +3206,7 @@ export class WebsocketGateway
       return;
     }
     // Verify sender owns both devices (or they are paired via cloud relay)
-    const isPairedMsg = this.areDevicesPaired(data.senderDeviceId, data.recipientDeviceId);
+    const isPairedMsg = this.isPairedSender(client, data);
     if (!isPairedMsg) {
       if (!client.userId) return { error: 'Not authenticated' };
       if (!(await this.verifyDeviceOwnership(client.userId, data.senderDeviceId, client))) {

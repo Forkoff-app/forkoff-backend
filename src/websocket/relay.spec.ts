@@ -15,8 +15,8 @@ describe('cloud relay', () => {
   const sockets: Socket[] = [];
   let sequence = 0;
 
-  const connect = async (auth: Record<string, unknown>): Promise<Socket> => {
-    const socket = io(relay.url, { auth, transports: ['websocket'], forceNew: true, reconnection: false });
+  const connect = async (auth: Record<string, unknown>, address = '198.51.100.1'): Promise<Socket> => {
+    const socket = io(relay.url, { auth, extraHeaders: { 'x-forwarded-for': address }, transports: ['websocket'], forceNew: true, reconnection: false });
     sockets.push(socket);
     await next(socket, 'connect');
     return socket;
@@ -78,6 +78,44 @@ describe('cloud relay', () => {
     const intruder = await connect({ clientType, sessionId: 's', userId: 'victim', deviceId: cli.id });
     if (intruder.connected) await next(intruder, 'disconnect');
     await expectDelivery(phone, cli);
+  });
+
+  it('passes pairing proofs on and ignores senders posing as a paired device', async () => {
+    const [cli, phone, stranger] = [await connectCli(), await connectPhone(), await connectPhone()];
+    await pair(cli, phone);
+    const init = { senderDeviceId: cli.id, recipientDeviceId: phone.id, ephemeralPublicKey: 'e', pairingProof: 'proof' };
+    const received = next(phone.socket, 'encrypted_key_exchange_init');
+    cli.socket.emit('encrypted_key_exchange_init', init);
+    expect((await received).pairingProof).toBe('proof');
+    const quiet = Promise.all([silent(phone.socket, 'encrypted_key_exchange_init'), silent(phone.socket, 'encrypted_message')]);
+    stranger.socket.emit('encrypted_key_exchange_init', init);
+    stranger.socket.emit('encrypted_message', message(cli, phone, 'forged'));
+    expect(await quiet).toEqual([true, true]);
+  });
+
+  it('limits wrong pairing codes per address', async () => {
+    const guess = async (address: string) => {
+      const socket = await connect({ clientType: 'mobile', mobileDeviceId: `guesser-${address}` }, address);
+      const rejected = next(socket, 'pair_device_reject');
+      socket.emit('pair_device', { pairingCode: 'WRONGONE' });
+      return (await rejected).reason;
+    };
+    for (let attempt = 0; attempt < 10; attempt++) expect(await guess('203.0.113.7')).toBe('Invalid pairing code');
+    expect(await guess('203.0.113.7')).toContain('Too many wrong codes');
+    expect(await guess('10.9.9.9, 203.0.113.7')).toContain('Too many wrong codes');
+    expect(await guess('203.0.113.8')).toBe('Invalid pairing code');
+  });
+
+  it('limits unpaired connections per address without touching paired ones', async () => {
+    const address = '203.0.113.9';
+    const waiting = await Promise.all(Array.from({ length: 50 }, (_, index) => connect({ clientType: 'mobile', mobileDeviceId: `waiting-${index}` }, address)));
+    const extra = await connect({ clientType: 'cli', deviceId: 'one-too-many' }, address);
+    if (extra.connected) await next(extra, 'disconnect');
+    waiting[0].disconnect();
+    await settle();
+    const allowed = await connect({ clientType: 'cli', deviceId: 'next-in-line' }, address);
+    await settle();
+    expect(allowed.connected).toBe(true);
   });
 
   it('serves several machines on one phone', async () => {

@@ -23,6 +23,9 @@ Each release is tagged `v<version>` in git.
 - Cloud-paired machines without an account no longer fill the logs with database errors.
 - Connections can no longer claim a user's ID. Anything other than a CLI or phone needs a verified login.
 - The public device status no longer includes the owner's ID.
+- Key exchanges carry the new pairing proof, and only a paired device can send as itself.
+- Ten wrong pairing codes block an address for 10 minutes. Unpaired connections are limited to 50 per address and 15 minutes.
+- Login and other request limits count each visitor separately behind a proxy.
 - Updated dependencies with known vulnerabilities.
 
 ### Removed
