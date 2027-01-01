@@ -232,6 +232,7 @@ export class WebsocketGateway
   private pairings = new PairingRegistry();
   private mobileSockets = new Map<string, AuthenticatedSocket>();
   private lastAttentionAt = new Map<string, number>();
+  private delayedAttention = new Map<string, NodeJS.Timeout>();
   // Cloud relay: CLI client connections (cliDeviceId -> socketId)
   private cliClientConnections = new Map<string, string>();
   // Cloud relay: CLI sockets (cliDeviceId -> Socket)
@@ -1006,18 +1007,29 @@ export class WebsocketGateway
     if (!pairing) return { error: 'Not authenticated' };
 
     const { mobileDeviceHash } = pairing;
-    const now = Date.now();
-    if (now - (this.lastAttentionAt.get(mobileDeviceHash) ?? 0) < ATTENTION_INTERVAL_MS) return { success: true };
-    this.lastAttentionAt.set(mobileDeviceHash, now);
-
-    const registered = await this.prisma.cloudPairing.findFirst({
-      where: { mobileDeviceHash, expoPushToken: { not: null } },
-      select: { expoPushToken: true },
-    });
-    if (registered?.expoPushToken) {
-      await this.notificationsService.sendPush([registered.expoPushToken], 'Claude needs you', 'Open ForkOff to respond.', { type: 'attention' });
+    if (this.delayedAttention.has(mobileDeviceHash)) return { success: true };
+    const wait = (this.lastAttentionAt.get(mobileDeviceHash) ?? 0) + ATTENTION_INTERVAL_MS - Date.now();
+    if (wait <= 0) {
+      await this.pushAttention(mobileDeviceHash);
+    } else {
+      this.delayedAttention.set(mobileDeviceHash, setTimeout(() => void this.pushAttention(mobileDeviceHash), wait));
     }
     return { success: true };
+  }
+
+  private async pushAttention(mobileDeviceHash: string): Promise<void> {
+    this.delayedAttention.delete(mobileDeviceHash);
+    this.lastAttentionAt.set(mobileDeviceHash, Date.now());
+    try {
+      const registered = await this.prisma.cloudPairing.findFirst({
+        where: { mobileDeviceHash, expoPushToken: { not: null } },
+        select: { expoPushToken: true },
+      });
+      if (!registered?.expoPushToken) return;
+      await this.notificationsService.sendPush([registered.expoPushToken], 'Claude needs you', 'Open ForkOff to respond.', { type: 'attention' });
+    } catch (error) {
+      this.logger.error(`Failed to send attention push: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private registerCli(client: AuthenticatedSocket, cliDeviceId: string): void {
@@ -1178,6 +1190,7 @@ export class WebsocketGateway
   }
 
   onModuleDestroy() {
+    this.delayedAttention.forEach((timer) => clearTimeout(timer));
     // Clear pairing code cleanup interval
     if (this.pairingCodeCleanupInterval) {
       clearInterval(this.pairingCodeCleanupInterval);

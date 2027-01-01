@@ -143,7 +143,7 @@ describe('cloud relay', () => {
     expect(attacker.token).not.toBe(phone.token);
   });
 
-  it('pushes one contentless alert for a burst of requests', async () => {
+  it('pushes a contentless alert at once, then one more for the rest of a burst', async () => {
     const cli = await connectCli();
     const phone = await connectPhone();
     await pair(cli, phone);
@@ -154,10 +154,13 @@ describe('cloud relay', () => {
     relay.pushes.length = 0;
     cli.socket.emit('attention', { secret: 'do not forward' });
     cli.socket.emit('attention');
+    cli.socket.emit('attention');
     (await connectCli(cli.id)).socket.emit('attention');
     await settle();
     expect(relay.pushes).toEqual([{
       tokens: ['ExponentPushToken[test]'], title: 'Claude needs you', body: 'Open ForkOff to respond.', data: { type: 'attention' },
     }]);
+    await new Promise((resolve) => setTimeout(resolve, 3_200));
+    expect(relay.pushes).toHaveLength(2);
   });
 });

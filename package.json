@@ -15,7 +15,8 @@
     "db:seed": "ts-node prisma/seed.ts",
     "test": "jest",
     "test:watch": "jest --watch",
-    "test:cov": "jest --coverage"
+    "test:cov": "jest --coverage",
+    "relay:test-server": "ts-node --transpile-only test/relay-server.ts"
   },
   "keywords": [
     "nestjs",
