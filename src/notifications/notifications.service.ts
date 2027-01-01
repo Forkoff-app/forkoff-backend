@@ -213,16 +213,11 @@ export class NotificationsService {
       return;
     }
 
-    const messages: ExpoPushMessage[] = tokens.map((token) => ({
-      to: token,
-      title,
-      body,
-      data,
-      sound: 'default',
-      priority: 'high',
-    }));
+    await this.sendPush(tokens, title, body, data);
+  }
 
-    await this.sendExpoPushNotifications(messages);
+  async sendPush(tokens: string[], title: string, body: string, data?: Record<string, unknown>): Promise<void> {
+    await this.sendExpoPushNotifications(tokens.map((to) => ({ to, title, body, data, sound: 'default', priority: 'high' })));
   }
 
   /**
@@ -304,9 +299,8 @@ export class NotificationsService {
    */
   private async handleInvalidToken(token: string): Promise<void> {
     try {
-      await this.prisma.pushToken.deleteMany({
-        where: { token },
-      });
+      await this.prisma.pushToken.deleteMany({ where: { token } });
+      await this.prisma.cloudPairing.updateMany({ where: { expoPushToken: token }, data: { expoPushToken: null } });
       this.logger.log(`Removed invalid push token: ${token.substring(0, 8)}...`);
     } catch (error) {
       this.logger.error(`Failed to remove invalid push token ${token.substring(0, 8)}...: ${error instanceof Error ? error.message : error}`);

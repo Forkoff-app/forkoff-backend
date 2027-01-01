@@ -15,7 +15,6 @@ import { AppConfigModule } from './app-config/app-config.module';
 import { GeoIpModule } from './geo-ip/geo-ip.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { AchievementsModule } from './achievements/achievements.module';
-import { PromptQueueModule } from './prompt-queue/prompt-queue.module';
 import { HealthModule } from './health/health.module';
 import { CryptoModule } from './crypto/crypto.module';
 import { GatewayModule } from './gateway/gateway.module';
@@ -69,7 +68,6 @@ import { GatewayModule } from './gateway/gateway.module';
     GeoIpModule,
     AnalyticsModule,
     AchievementsModule,
-    PromptQueueModule,
     CryptoModule,
     GatewayModule,
 

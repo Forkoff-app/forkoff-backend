@@ -17,16 +17,11 @@ import { ClaudeSessionsService } from '../claude-sessions/claude-sessions.servic
 import { NotificationsService } from '../notifications/notifications.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AchievementCheckerService } from '../achievements/achievement-checker.service';
-import { PromptQueueService } from '../prompt-queue/prompt-queue.service';
+import { hashDeviceId, PairingRegistry } from './pairing-registry';
 import { PrismaService } from '../prisma/prisma.service';
 import { DeviceStatus } from '@prisma/client';
 import { truncateId } from '../logging/sanitize';
-import { createHash, randomBytes, randomUUID } from 'crypto';
-
-/** Hash a raw device ID to a 32-hex-char (128-bit) opaque identifier for storage */
-function hashDeviceId(rawId: string): string {
-  return createHash('sha256').update(rawId).digest('hex').slice(0, 32);
-}
+import { randomUUID } from 'crypto';
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -35,6 +30,7 @@ interface AuthenticatedSocket extends Socket {
   clientType?: 'user-scoped' | 'session-scoped' | 'cli'; // Connection scoping type
   sessionId?: string; // Session ID for session-scoped connections
   cliVersion?: string; // CLI version from handshake auth
+  pairedMobileId?: string;
 }
 
 // Cloud relay pairing: in-memory store for pairing codes registered by CLI clients
@@ -46,16 +42,9 @@ interface PairingCodeEntry {
   createdAt: number;
 }
 
-// Cloud relay: paired device tokens for reconnect authentication
-interface PairedDeviceEntry {
-  mobileDeviceId: string;
-  cliRelayToken: string;
-  mobileRelayToken: string;
-  pairId: string;
-}
-
 /** TTL for pairing codes (10 minutes) */
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
+const ATTENTION_INTERVAL_MS = 3_000;
 
 // Terminal command payload
 interface TerminalCommandPayload {
@@ -183,15 +172,7 @@ export class WebsocketGateway
     // Load persisted cloud pairings from DB into in-memory maps
     try {
       const pairings = await this.prisma.cloudPairing.findMany();
-      for (const p of pairings) {
-        this.pairedDevices.set(p.cliDeviceHash, {
-          mobileDeviceId: p.mobileDeviceHash,
-          cliRelayToken: p.cliRelayToken,
-          mobileRelayToken: p.mobileRelayToken,
-          pairId: p.pairId,
-        });
-        this.mobileToCli.set(p.mobileDeviceHash, p.cliDeviceHash);
-      }
+      this.pairings.load(pairings);
       this.logger.log(`Loaded ${pairings.length} cloud pairing(s) from DB`);
     } catch (error) {
       this.logger.error(`Failed to load cloud pairings from DB: ${error instanceof Error ? error.message : String(error)}`);
@@ -248,14 +229,13 @@ export class WebsocketGateway
 
   // Cloud relay: in-memory pairing code store (code -> CLI info, TTL: 10min)
   private pairingCodes = new Map<string, PairingCodeEntry>();
-  // Cloud relay: paired device tokens (cliDeviceId -> pairing tokens)
-  private pairedDevices = new Map<string, PairedDeviceEntry>();
+  private pairings = new PairingRegistry();
+  private mobileSockets = new Map<string, AuthenticatedSocket>();
+  private lastAttentionAt = new Map<string, number>();
   // Cloud relay: CLI client connections (cliDeviceId -> socketId)
   private cliClientConnections = new Map<string, string>();
   // Cloud relay: CLI sockets (cliDeviceId -> Socket)
   private cliClientSockets = new Map<string, AuthenticatedSocket>();
-  // Cloud relay: mobile-to-CLI device mapping (mobileDeviceId -> cliDeviceId)
-  private mobileToCli = new Map<string, string>();
   // Cleanup interval for expired pairing codes
   private pairingCodeCleanupInterval: NodeJS.Timeout | null = null;
 
@@ -266,7 +246,6 @@ export class WebsocketGateway
     private notificationsService: NotificationsService,
     private analyticsService: AnalyticsService,
     private achievementCheckerService: AchievementCheckerService,
-    private promptQueueService: PromptQueueService,
     private prisma: PrismaService,
   ) {
     const supabaseUrl = configService.get<string>('SUPABASE_URL');
@@ -314,19 +293,9 @@ export class WebsocketGateway
       return device.userId === userId;
     }
 
-    // Cloud relay: verify the requesting mobile is actually paired to this CLI device.
-    // mobileToCli maps hashed(mobileDeviceId) -> hashed(cliDeviceId).
-    if (this.cliClientConnections.has(deviceId) && client) {
-      const mobileDeviceId = client.handshake?.auth?.mobileDeviceId as string | undefined;
-      if (mobileDeviceId) {
-        const mobileHash = hashDeviceId(mobileDeviceId);
-        const cliHash = hashDeviceId(deviceId);
-        const pairedCliHash = this.mobileToCli.get(mobileHash);
-        if (pairedCliHash === cliHash) {
-          this.deviceOwnershipCache.set(deviceId, { userId, cachedAt: Date.now() });
-          return true;
-        }
-      }
+    if (client?.pairedMobileId && this.pairings.arePaired(client.pairedMobileId, deviceId)) {
+      this.deviceOwnershipCache.set(deviceId, { userId, cachedAt: Date.now() });
+      return true;
     }
 
     return false;
@@ -400,8 +369,6 @@ export class WebsocketGateway
       const rawClientType = client.handshake.auth?.clientType as string | undefined;
       if (rawClientType === 'cli') {
         const cliDeviceId = client.handshake.auth?.deviceId as string;
-        const relayToken = client.handshake.auth?.relayToken as string | undefined;
-
         if (!cliDeviceId) {
           this.logger.warn(`[WS] CLI client connected without deviceId — disconnecting`);
           client.disconnect(true);
@@ -412,47 +379,15 @@ export class WebsocketGateway
         client.deviceId = cliDeviceId;
         client.isDevice = true;
 
-        // If relay token provided, verify against stored pair (keyed by hashed ID)
-        if (relayToken) {
-          const cliHash = hashDeviceId(cliDeviceId);
-          const pair = this.pairedDevices.get(cliHash);
-          if (pair && pair.cliRelayToken === relayToken) {
-            this.logger.log(`CLI ${truncateId(cliDeviceId)} authenticated via relay token`);
-          } else if (pair && pair.cliRelayToken !== relayToken) {
-            // Token mismatch — check if device is registered in DB (legitimate reconnect with rotated token)
-            const dbDevice = await this.prisma.device.findUnique({
-              where: { id: cliDeviceId },
-              select: { userId: true },
-            });
-            if (dbDevice?.userId) {
-              // Device exists in DB — auto-heal: update the stored relay token
-              this.logger.log(`CLI ${truncateId(cliDeviceId)} relay token mismatch but device registered — updating stored token`);
-              pair.cliRelayToken = relayToken;
-              // Persist updated token to DB (non-blocking)
-              this.prisma.cloudPairing.updateMany({
-                where: { cliDeviceHash: cliHash },
-                data: { cliRelayToken: relayToken },
-              }).catch((err) =>
-                this.logger.error(`Failed to update relay token in DB: ${err instanceof Error ? err.message : String(err)}`),
-              );
-            } else {
-              // Unknown device with wrong token — reject
-              this.logger.warn(`CLI ${truncateId(cliDeviceId)} relay token mismatch and device not in DB — rejecting`);
-              client.disconnect(true);
-              return;
-            }
-          } else {
-            // No pair entry in memory — check DB for the device
-            this.logger.log(`CLI ${truncateId(cliDeviceId)} no in-memory pair entry — allowing connection`);
-          }
+        client.data.relayToken = client.handshake.auth?.relayToken;
+        const pairing = this.pairings.forCli(cliDeviceId, client.data.relayToken);
+        if (!pairing && this.pairings.has(cliDeviceId)) {
+          this.logger.warn(`CLI ${truncateId(cliDeviceId)} presented no valid relay token — it can only pair again`);
+          return;
         }
 
-        // Track CLI client connection
-        this.cliClientConnections.set(cliDeviceId, client.id);
-        this.cliClientSockets.set(cliDeviceId, client);
-        this.deviceConnections.set(cliDeviceId, client.id);
-        this.cancelGraceTimer(cliDeviceId);
-        this.offlineNotified.delete(cliDeviceId);
+        this.registerCli(client, cliDeviceId);
+        if (pairing) this.joinPairedUser(client, pairing.mobileDeviceHash, cliDeviceId);
 
         // Join device room so events addressed to this device reach the CLI
         client.join(`device:${cliDeviceId}`);
@@ -478,103 +413,24 @@ export class WebsocketGateway
           this.logger.log(`CLI ${cliDeviceId} connected (device not yet in DB — awaiting pairing)`);
         }
 
-        // Fallback: use userId from CLI auth handshake if DB lookup didn't set it
-        if (!client.userId) {
-          const cliAuthUserId = client.handshake.auth?.userId as string | undefined;
-          if (cliAuthUserId) {
-            client.userId = cliAuthUserId;
-            this.deviceOwnershipCache.set(cliDeviceId, { userId: cliAuthUserId, cachedAt: Date.now() });
-            if (!this.userConnections.has(cliAuthUserId)) {
-              this.userConnections.set(cliAuthUserId, new Set());
-            }
-            this.userConnections.get(cliAuthUserId)!.add(client.id);
-            client.join(`user:${cliAuthUserId}`);
-            this.logger.log(`CLI ${truncateId(cliDeviceId)} userId set from auth handshake: ${truncateId(cliAuthUserId)}`);
-          }
-        }
-
-        // Check if paired mobile is online and notify both sides (keyed by hashed ID)
-        const cliHashForPair = hashDeviceId(cliDeviceId);
-        const pairEntry = this.pairedDevices.get(cliHashForPair);
-        if (pairEntry) {
-          // pairEntry.mobileDeviceId is the hashed mobile ID — scan sockets by raw auth
-          const mobileSocketId = this.findMobileSocketForDeviceHash(pairEntry.mobileDeviceId);
-          if (mobileSocketId) {
-            client.emit('mobile_connected', { deviceId: pairEntry.mobileDeviceId });
-
-            // Retroactive relay auth: if mobile connected before CLI had a userId, set it now
-            if (client.userId) {
-              const mobileSocket = this.connectedSockets.get(mobileSocketId);
-              if (mobileSocket && !mobileSocket.userId) {
-                mobileSocket.userId = client.userId;
-                if (!this.userConnections.has(client.userId)) {
-                  this.userConnections.set(client.userId, new Set());
-                }
-                this.userConnections.get(client.userId)!.add(mobileSocketId);
-                mobileSocket.join(`user:${client.userId}`);
-                this.logger.log(`Retroactively set userId for mobile socket ${mobileSocketId} from CLI ${truncateId(cliDeviceId)}`);
-              }
-            }
-          }
+        const mobileSocket = pairing && this.mobileSockets.get(pairing.mobileDeviceHash);
+        if (mobileSocket?.connected) {
+          client.emit('mobile_connected', { deviceId: mobileSocket.pairedMobileId });
+          this.joinPairedMobile(mobileSocket, cliDeviceId);
         }
 
         this.logger.log(`CLI client connected: device=${cliDeviceId} (socket: ${client.id})`);
         return;
       }
 
-      // Cloud relay: route mobile to paired CLI (if mobile has a relay token or known mobileDeviceId)
-      const mobileDeviceIdAuth = client.handshake.auth?.mobileDeviceId as string | undefined;
-      const mobileRelayToken = client.handshake.auth?.relayToken as string | undefined;
-      if (mobileDeviceIdAuth && rawClientType === 'mobile') {
-        // Look up pairing using hashed mobile ID
-        const mobileHash = hashDeviceId(mobileDeviceIdAuth);
-        const pairedCliHash = this.mobileToCli.get(mobileHash);
-        if (pairedCliHash) {
-          const pair = this.pairedDevices.get(pairedCliHash);
-          if (pair) {
-            // Verify relay token if provided — auto-heal on mismatch for known devices
-            if (mobileRelayToken && pair.mobileRelayToken !== mobileRelayToken) {
-              this.logger.log(`Mobile ${truncateId(mobileDeviceIdAuth)} relay token mismatch — updating stored token`);
-              pair.mobileRelayToken = mobileRelayToken;
-              this.prisma.cloudPairing.updateMany({
-                where: { mobileDeviceHash: mobileHash },
-                data: { mobileRelayToken },
-              }).catch((err) =>
-                this.logger.error(`Failed to update mobile relay token: ${err instanceof Error ? err.message : String(err)}`),
-              );
-            }
-
-            // Resolve raw CLI device ID from live routing maps for Socket.io room join
-            const rawCliDeviceId = this.findRawCliDeviceIdByHash(pairedCliHash);
-            if (rawCliDeviceId) {
-              // Join mobile into CLI's device room for event routing
-              client.join(`device:${rawCliDeviceId}`);
-
-              // Notify CLI that mobile is connected
-              const cliSocket = this.cliClientSockets.get(rawCliDeviceId);
-              if (cliSocket?.connected) {
-                cliSocket.emit('mobile_connected', { deviceId: mobileDeviceIdAuth });
-              }
-
-              // Relay auth: derive mobile's userId from the paired CLI device
-              // (mobile authenticates via relayToken, not Supabase JWT)
-              const resolvedUserId = cliSocket?.userId || this.deviceOwnershipCache.get(rawCliDeviceId)?.userId;
-              if (resolvedUserId) {
-                client.userId = resolvedUserId;
-                if (!this.userConnections.has(resolvedUserId)) {
-                  this.userConnections.set(resolvedUserId, new Set());
-                }
-                this.userConnections.get(resolvedUserId)!.add(client.id);
-                client.join(`user:${resolvedUserId}`);
-                this.logger.log(`Mobile ${truncateId(mobileDeviceIdAuth)} authenticated via relay (userId: ${truncateId(resolvedUserId)})`);
-              } else {
-                this.logger.warn(`Mobile ${truncateId(mobileDeviceIdAuth)} routed to CLI ${truncateId(rawCliDeviceId)} but no userId resolved — handlers requiring auth will fail`);
-              }
-
-              this.logger.log(`Mobile ${truncateId(mobileDeviceIdAuth)} routed to CLI device ${truncateId(rawCliDeviceId)}`);
-            }
-          }
+      const mobileDeviceId = client.handshake.auth?.mobileDeviceId as string | undefined;
+      if (rawClientType === 'mobile' && mobileDeviceId) {
+        const pairings = this.pairings.forMobile(mobileDeviceId, client.handshake.auth?.relayToken);
+        if (pairings.length) {
+          this.registerMobile(client, mobileDeviceId);
+          for (const pairing of pairings) this.announceMobile(client, pairing.cliDeviceHash);
         }
+        return;
       }
 
       // Get session/device info for CLI connections
@@ -861,7 +717,8 @@ export class WebsocketGateway
 
     // Handle device disconnection — use grace period to tolerate brief network blips
     // Skip for session-scoped connections — they don't represent the device going offline
-    if (client.deviceId && client.clientType !== 'session-scoped') {
+    const routedSocketId = client.deviceId && this.deviceConnections.get(client.deviceId);
+    if (client.deviceId && client.clientType !== 'session-scoped' && (!routedSocketId || routedSocketId === client.id)) {
       const disconnectedDeviceId = client.deviceId;
       const disconnectedCliVersion = client.cliVersion;
 
@@ -966,25 +823,25 @@ export class WebsocketGateway
 
     // Clean up CLI cloud relay client connections
     if (client.clientType === 'cli' && client.deviceId) {
-      this.cliClientConnections.delete(client.deviceId);
-      this.cliClientSockets.delete(client.deviceId);
+      const current = this.cliClientSockets.get(client.deviceId) === client;
+      if (current) {
+        this.cliClientConnections.delete(client.deviceId);
+        this.cliClientSockets.delete(client.deviceId);
+        this.server.to(`device:${client.deviceId}`).emit('device_status', { deviceId: client.deviceId, status: DeviceStatus.OFFLINE });
+      }
+      this.logger.log(`CLI client disconnected: device=${truncateId(client.deviceId)} (socket: ${client.id})`);
+    }
 
-      // Notify paired mobile that CLI went offline (keyed by hashed ID)
-      const cliHash = hashDeviceId(client.deviceId);
-      const pair = this.pairedDevices.get(cliHash);
-      if (pair) {
-        const mobileSocketId = this.findMobileSocketForDeviceHash(pair.mobileDeviceId);
-        if (mobileSocketId) {
-          const mobileSocket = this.connectedSockets.get(mobileSocketId);
-          if (mobileSocket) {
-            mobileSocket.emit('mobile_disconnected', {
-              deviceId: client.deviceId,
-              reason: 'cli_disconnected',
-            });
+    if (client.pairedMobileId) {
+      const mobileHash = hashDeviceId(client.pairedMobileId);
+      if (this.mobileSockets.get(mobileHash) === client) {
+        this.mobileSockets.delete(mobileHash);
+        for (const [cliDeviceId, cli] of this.cliClientSockets) {
+          if (this.pairings.arePaired(cliDeviceId, client.pairedMobileId)) {
+            cli.emit('mobile_disconnected', { deviceId: client.pairedMobileId, reason: 'mobile_disconnected' });
           }
         }
       }
-      this.logger.log(`CLI client disconnected: device=${truncateId(client.deviceId)} (socket: ${client.id})`);
     }
 
     // Notify CLI sessions that mobile user disconnected
@@ -1026,7 +883,7 @@ export class WebsocketGateway
 
     this.pairingCodes.set(code, {
       cliSocketId: client.id,
-      cliDeviceId: data.deviceId,
+      cliDeviceId: client.deviceId!,
       cliDeviceName: data.deviceName || 'CLI Device',
       platform: data.platform || 'unknown',
       createdAt: Date.now(),
@@ -1060,47 +917,29 @@ export class WebsocketGateway
         return { error: 'Pairing code expired' };
       }
 
-      // Generate relay tokens
-      const pairId = randomUUID();
-      const cliRelayToken = randomBytes(32).toString('hex');
-      const mobileRelayToken = randomBytes(32).toString('hex');
-
-      // Hash device IDs for pairing/auth maps and DB storage
-      const cliHash = hashDeviceId(entry.cliDeviceId);
-      const mobileHash = hashDeviceId(data.mobileDeviceId);
-
-      // Store pairing keyed by hashed CLI device ID
-      this.pairedDevices.set(cliHash, {
-        mobileDeviceId: mobileHash,
-        cliRelayToken,
-        mobileRelayToken,
-        pairId,
-      });
-
-      // Track mobile-to-CLI mapping using hashed IDs
-      this.mobileToCli.set(mobileHash, cliHash);
-
-      // Persist to DB (non-blocking — don't fail pairing if DB write fails)
-      this.prisma.cloudPairing.create({
-        data: {
-          cliDeviceHash: cliHash,
-          mobileDeviceHash: mobileHash,
-          cliRelayToken,
-          mobileRelayToken,
-          pairId,
-        },
-      }).catch((err) => {
-        this.logger.error(`Failed to persist cloud pairing: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      const mobileDeviceId = client.handshake.auth?.mobileDeviceId as string | undefined;
+      if (!mobileDeviceId || (data.mobileDeviceId && data.mobileDeviceId !== mobileDeviceId)) {
+        client.emit('pair_device_reject', { reason: 'Unknown mobile device' });
+        return { error: 'Unknown mobile device' };
+      }
+      const pairing = this.pairings.create(entry.cliDeviceId, mobileDeviceId, client.handshake.auth?.relayToken, randomUUID());
+      const { pairId, cliRelayToken, mobileRelayToken } = pairing;
+      this.prisma.cloudPairing
+        .upsert({
+          where: { cliDeviceHash: pairing.cliDeviceHash },
+          create: pairing,
+          update: { ...pairing, expoPushToken: null, pushPlatform: null },
+        })
+        .catch((err) => this.logger.error(`Failed to persist cloud pairing: ${err instanceof Error ? err.message : String(err)}`));
 
       // Remove used pairing code
       this.pairingCodes.delete(code);
 
       // Forward pair_device to CLI socket with mobile info + relay token
-      const cliSocket = this.cliClientSockets.get(entry.cliDeviceId) || this.connectedSockets.get(entry.cliSocketId);
+      const cliSocket = this.connectedSockets.get(entry.cliSocketId) as AuthenticatedSocket | undefined;
       if (cliSocket) {
         cliSocket.emit('pair_device', {
-          mobileDeviceId: data.mobileDeviceId,
+          mobileDeviceId,
           pairId,
           cliRelayToken,
         });
@@ -1111,18 +950,17 @@ export class WebsocketGateway
             deviceId: ackData.deviceId || entry.cliDeviceId,
             deviceName: ackData.deviceName || entry.cliDeviceName,
             platform: ackData.platform || entry.platform,
-            mobileDeviceId: data.mobileDeviceId,
+            mobileDeviceId,
             pairId,
             mobileRelayToken,
           });
 
-          // Join mobile into CLI's device room for event routing
-          client.join(`device:${entry.cliDeviceId}`);
-
-          this.logger.log(`Cloud pairing complete: CLI=${entry.cliDeviceId}, mobile=${truncateId(data.mobileDeviceId)}, pair=${pairId}`);
-
-          // Notify CLI that mobile is now connected
-          cliSocket.emit('mobile_connected', { deviceId: data.mobileDeviceId });
+          cliSocket.data.relayToken = cliRelayToken;
+          this.registerCli(cliSocket, entry.cliDeviceId);
+          this.joinPairedUser(cliSocket, pairing.mobileDeviceHash, entry.cliDeviceId);
+          this.registerMobile(client, mobileDeviceId);
+          this.announceMobile(client, pairing.cliDeviceHash);
+          this.logger.log(`Cloud pairing complete: CLI=${truncateId(entry.cliDeviceId)}, mobile=${truncateId(mobileDeviceId)}`);
         });
       } else {
         client.emit('pair_device_reject', { reason: 'CLI device is no longer connected' });
@@ -1148,56 +986,72 @@ export class WebsocketGateway
       return { error: 'Push token required' };
     }
 
-    // For authenticated (Supabase) users, use existing PushToken table
+    if (client.pairedMobileId) {
+      await this.prisma.cloudPairing.updateMany({
+        where: { mobileDeviceHash: hashDeviceId(client.pairedMobileId) },
+        data: { expoPushToken: data.token, pushPlatform: data.platform || 'unknown' },
+      });
+      return { success: true };
+    }
     if (client.userId) {
       await this.notificationsService.registerToken(client.userId, data.token, data.platform || 'unknown');
       return { success: true };
     }
+    return { error: 'Not authenticated' };
+  }
 
-    // For cloud relay mobile clients, store on the CloudPairing row
-    const mobileDeviceId = data.mobileDeviceId || (client.handshake.auth?.mobileDeviceId as string);
-    if (!mobileDeviceId) {
-      return { error: 'No mobileDeviceId — cannot associate push token' };
+  @SubscribeMessage('attention')
+  async handleAttention(@ConnectedSocket() client: AuthenticatedSocket) {
+    const pairing = client.deviceId && this.pairings.forCli(client.deviceId, client.data.relayToken);
+    if (!pairing) return { error: 'Not authenticated' };
+
+    const { mobileDeviceHash } = pairing;
+    const now = Date.now();
+    if (now - (this.lastAttentionAt.get(mobileDeviceHash) ?? 0) < ATTENTION_INTERVAL_MS) return { success: true };
+    this.lastAttentionAt.set(mobileDeviceHash, now);
+
+    const registered = await this.prisma.cloudPairing.findFirst({
+      where: { mobileDeviceHash, expoPushToken: { not: null } },
+      select: { expoPushToken: true },
+    });
+    if (registered?.expoPushToken) {
+      await this.notificationsService.sendPush([registered.expoPushToken], 'Claude needs you', 'Open ForkOff to respond.', { type: 'attention' });
     }
+    return { success: true };
+  }
 
+  private registerCli(client: AuthenticatedSocket, cliDeviceId: string): void {
+    this.cliClientConnections.set(cliDeviceId, client.id);
+    this.cliClientSockets.set(cliDeviceId, client);
+    this.deviceConnections.set(cliDeviceId, client.id);
+    this.cancelGraceTimer(cliDeviceId);
+    this.offlineNotified.delete(cliDeviceId);
+  }
+
+  private registerMobile(client: AuthenticatedSocket, mobileDeviceId: string): void {
+    client.pairedMobileId = mobileDeviceId;
     const mobileHash = hashDeviceId(mobileDeviceId);
-    try {
-      const updated = await this.prisma.cloudPairing.updateMany({
-        where: { mobileDeviceHash: mobileHash },
-        data: { expoPushToken: data.token, pushPlatform: data.platform || 'unknown' },
-      });
-      if (updated.count > 0) {
-        this.logger.log(`Stored push token for cloud mobile ${truncateId(mobileDeviceId)}`);
-        return { success: true };
-      }
-      return { error: 'No cloud pairing found for this mobile device' };
-    } catch (error) {
-      this.logger.error(`Failed to store push token: ${error instanceof Error ? error.message : String(error)}`);
-      return { error: 'Failed to store push token' };
+    this.mobileSockets.set(mobileHash, client);
+    this.joinPairedUser(client, mobileHash);
+  }
+
+  private joinPairedUser(client: AuthenticatedSocket, mobileDeviceHash: string, cliDeviceId?: string): void {
+    client.userId ??= `paired:${mobileDeviceHash}`;
+    client.join(`user:${client.userId}`);
+    if (cliDeviceId) this.deviceOwnershipCache.set(cliDeviceId, { userId: client.userId, cachedAt: Date.now() });
+  }
+
+  private announceMobile(client: AuthenticatedSocket, cliDeviceHash: string): void {
+    for (const [cliDeviceId, cli] of this.cliClientSockets) {
+      if (hashDeviceId(cliDeviceId) !== cliDeviceHash || !cli.connected) continue;
+      this.joinPairedMobile(client, cliDeviceId);
+      cli.emit('mobile_connected', { deviceId: client.pairedMobileId });
     }
   }
 
-  /** Helper: Find mobile socket ID by hashed mobileDeviceId (compares hash of each socket's raw auth ID) */
-  private findMobileSocketForDeviceHash(mobileDeviceHash: string): string | null {
-    for (const [, socket] of this.connectedSockets) {
-      const auth = socket.handshake?.auth;
-      if (auth?.clientType === 'mobile' && auth?.mobileDeviceId) {
-        if (hashDeviceId(auth.mobileDeviceId as string) === mobileDeviceHash) {
-          return socket.id;
-        }
-      }
-    }
-    return null;
-  }
-
-  /** Helper: Resolve raw CLI device ID from cliClientConnections by comparing hashes */
-  private findRawCliDeviceIdByHash(cliHash: string): string | null {
-    for (const rawId of this.cliClientConnections.keys()) {
-      if (hashDeviceId(rawId) === cliHash) {
-        return rawId;
-      }
-    }
-    return null;
+  private joinPairedMobile(client: AuthenticatedSocket, cliDeviceId: string): void {
+    client.join(`device:${cliDeviceId}`);
+    client.emit('device_status', { deviceId: cliDeviceId, status: DeviceStatus.ONLINE });
   }
 
   // Mobile app subscribes to device updates
@@ -1324,6 +1178,7 @@ export class WebsocketGateway
   }
 
   onModuleDestroy() {
+    this.disconnectGraceTimers.forEach((timer) => clearTimeout(timer));
     // Clear pairing code cleanup interval
     if (this.pairingCodeCleanupInterval) {
       clearInterval(this.pairingCodeCleanupInterval);
@@ -3178,144 +3033,6 @@ export class WebsocketGateway
     return { success: true };
   }
 
-  // ==================== RATE LIMIT & QUEUE EVENTS ====================
-
-  // CLI reports rate limit detected
-  @SubscribeMessage('rate_limit_detected')
-  async handleRateLimitDetected(
-    @ConnectedSocket() client: AuthenticatedSocket,
-    @MessageBody() data: {
-      deviceId: string;
-      sessionKey?: string;
-      prompt: string;
-      rateLimitReason?: string;
-      retryAfter?: string; // ISO date string
-    },
-  ): Promise<{ success: true; queueItemId?: string } | { error: string }> {
-    if (!client.userId) {
-      return { error: 'Not authenticated' };
-    }
-
-    this.logger.log(`Rate limit detected for user ${truncateId(client.userId)}: ${data.rateLimitReason}`);
-
-    try {
-      // Queue the prompt
-      const queueItem = await this.promptQueueService.queuePrompt(client.userId, {
-        deviceId: data.deviceId,
-        sessionKey: data.sessionKey,
-        prompt: data.prompt,
-        rateLimitReason: data.rateLimitReason,
-        retryAfter: data.retryAfter ? new Date(data.retryAfter) : undefined,
-      });
-
-      // Notify user's mobile app
-      this.server.to(`user:${client.userId}`).emit('prompt_queued', {
-        queueItemId: queueItem.id,
-        deviceId: data.deviceId,
-        sessionKey: data.sessionKey,
-        prompt: data.prompt.substring(0, 100) + (data.prompt.length > 100 ? '...' : ''),
-        rateLimitReason: data.rateLimitReason,
-        retryAfter: data.retryAfter,
-        createdAt: queueItem.createdAt.toISOString(),
-      });
-
-      return { success: true, queueItemId: queueItem.id };
-    } catch (error) {
-      this.logger.error(`Failed to queue prompt: ${error instanceof Error ? error.message : String(error)}`);
-      return { error: 'Failed to queue prompt' };
-    }
-  }
-
-  // Mobile triggers queue item execution
-  @SubscribeMessage('execute_queue_item')
-  async handleExecuteQueueItem(
-    @ConnectedSocket() client: AuthenticatedSocket,
-    @MessageBody() data: {
-      queueItemId: string;
-    },
-  ): Promise<{ success: true } | { error: string }> {
-    if (!client.userId) {
-      return { error: 'Not authenticated' };
-    }
-
-    try {
-      const item = await this.promptQueueService.getQueueItem(client.userId, data.queueItemId);
-
-      // Mark as executing
-      await this.promptQueueService.markExecuting(item.id);
-
-      // Emit to user's CLIs
-      this.server.to(`user:${client.userId}`).emit('queue_item_executing', {
-        queueItemId: item.id,
-        deviceId: item.deviceId,
-        sessionKey: item.sessionKey,
-        prompt: item.prompt,
-      });
-
-      // Also try to send directly to the session if connected
-      if (item.sessionKey && this.isSessionConnected(item.sessionKey)) {
-        this.sendToSession(item.sessionKey, 'queue_item_executing', {
-          queueItemId: item.id,
-          prompt: item.prompt,
-        });
-      } else if (item.deviceId && this.isDeviceOnline(item.deviceId)) {
-        this.sendToDevice(item.deviceId, 'queue_item_executing', {
-          queueItemId: item.id,
-          sessionKey: item.sessionKey,
-          prompt: item.prompt,
-        });
-      }
-
-      return { success: true };
-    } catch (error) {
-      this.logger.error(`Failed to execute queue item: ${error instanceof Error ? error.message : String(error)}`);
-      const message = error instanceof Error ? error.message : 'Failed to execute queue item';
-      return { error: message };
-    }
-  }
-
-  // CLI reports queue item execution completed
-  @SubscribeMessage('queue_item_completed')
-  async handleQueueItemCompleted(
-    @ConnectedSocket() client: AuthenticatedSocket,
-    @MessageBody() data: {
-      queueItemId: string;
-      success: boolean;
-      errorMessage?: string;
-    },
-  ): Promise<{ success: true } | { error: string }> {
-    if (!client.userId) {
-      return { error: 'Not authenticated' };
-    }
-
-    try {
-      if (data.success) {
-        await this.promptQueueService.markCompleted(data.queueItemId);
-      } else {
-        await this.promptQueueService.markFailed(data.queueItemId, data.errorMessage);
-      }
-
-      // Notify user's mobile app
-      this.server.to(`user:${client.userId}`).emit('queue_item_executed', {
-        queueItemId: data.queueItemId,
-        success: data.success,
-        errorMessage: data.errorMessage,
-        executedAt: new Date().toISOString(),
-      });
-
-      // Also emit queue update
-      const pendingCount = await this.promptQueueService.getPendingCount(client.userId);
-      this.server.to(`user:${client.userId}`).emit('queue_updated', {
-        pendingCount,
-      });
-
-      return { success: true };
-    } catch (error) {
-      this.logger.error(`Failed to mark queue item completed: ${error instanceof Error ? error.message : String(error)}`);
-      return { error: 'Failed to update queue item' };
-    }
-  }
-
   // ===== E2EE (End-to-End Encryption) Handlers =====
 
   /**
@@ -3462,13 +3179,8 @@ export class WebsocketGateway
       return this.connectedSockets.get(socketId) as AuthenticatedSocket | null;
     }
 
-    // Fallback: scan for mobile socket with matching mobileDeviceId (cloud relay)
-    for (const [, socket] of this.connectedSockets) {
-      const auth = socket.handshake?.auth;
-      if (auth?.clientType === 'mobile' && auth?.mobileDeviceId === deviceId) {
-        return socket as AuthenticatedSocket;
-      }
-    }
+    const mobileSocket = this.mobileSockets.get(hashDeviceId(deviceId));
+    if (mobileSocket) return mobileSocket;
 
     return null;
   }
@@ -3477,17 +3189,6 @@ export class WebsocketGateway
    * Check if two device IDs are paired via cloud relay
    */
   private areDevicesPaired(deviceIdA: string, deviceIdB: string): boolean {
-    const hashA = hashDeviceId(deviceIdA);
-    const hashB = hashDeviceId(deviceIdB);
-
-    // Check if A is mobile paired to B (CLI)
-    const pairedCliHash = this.mobileToCli.get(hashA);
-    if (pairedCliHash === hashB) return true;
-
-    // Check if B is mobile paired to A (CLI)
-    const pairedCliHash2 = this.mobileToCli.get(hashB);
-    if (pairedCliHash2 === hashA) return true;
-
-    return false;
+    return this.pairings.arePaired(deviceIdA, deviceIdB);
   }
 }

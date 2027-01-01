@@ -6,6 +6,22 @@ Each release is tagged `v<version>` in git.
 
 ## [Unreleased]
 
+### Added
+- One phone can use several machines at the same time.
+- Encrypted approval requests now trigger a push. It says only "Claude needs you"; the relay never learns what Claude asked.
+- Relay tests over real sockets.
+
+### Fixed
+- Pairing a machine again is saved, so it survives a server restart.
+- The machine is told when the phone connects, disconnects or returns, using the phone's real ID.
+
+### Security
+- Routing requires a valid relay token on both sides. A wrong token used to be accepted and saved as the new one.
+- A machine can no longer claim another user's ID in its handshake.
+
+### Removed
+- The prompt queue. Nothing used it, and it stored prompts unencrypted. Its database tables are left in place.
+
 ## [1.1.0] - 2026-09-10
 
 ### Added
